@@ -1,0 +1,287 @@
+# AWS SAM Template for Timestamp Authority on Lambda
+# This provides a serverless, cost-effective deployment option
+# Uses Lambda Web Adapter for compatibility with the existing HTTP server
+
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+
+Description: >
+  Sigstore Timestamp Authority on AWS Lambda
+  RFC 3161 compliant timestamp service using Lambda and API Gateway
+
+Parameters:
+  Environment:
+    Type: String
+    Default: production
+    AllowedValues:
+      - development
+      - staging
+      - production
+    Description: Environment name
+
+  KMSKeyArn:
+    Type: String
+    Description: ARN of the KMS key used for signing timestamps
+    AllowedPattern: "arn:aws:kms:[a-z0-9-]+:[0-9]{12}:key/[a-zA-Z0-9-]+"
+
+  CertificateChainS3Bucket:
+    Type: String
+    Description: S3 bucket containing the root certificate chain
+
+  CertificateChainS3Key:
+    Type: String
+    Description: S3 key for the certificate chain file (e.g., certificates/root-chain.pem)
+
+  NTPConfigS3Key:
+    Type: String
+    Default: ""
+    Description: Optional S3 key for NTP monitoring configuration
+
+  MemorySize:
+    Type: Number
+    Default: 512
+    AllowedValues: [128, 256, 512, 1024, 2048, 3008]
+    Description: Lambda function memory in MB (CPU scales with memory)
+
+  Timeout:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 900
+    Description: Lambda function timeout in seconds
+
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1827, 3653]
+    Description: CloudWatch Logs retention period
+
+  ReservedConcurrentExecutions:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    MaxValue: 1000
+    Description: Reserved concurrent executions for the Lambda function
+
+Conditions:
+  HasNTPConfig: !Not [!Equals [!Ref NTPConfigS3Key, ""]]
+
+Globals:
+  Function:
+    Timeout: !Ref Timeout
+    MemorySize: !Ref MemorySize
+    Runtime: provided.al2023
+    Architectures:
+      - x86_64
+    Environment:
+      Variables:
+        LOG_LEVEL: info
+        AWS_LAMBDA_EXEC_WRAPPER: /opt/bootstrap
+    Tags:
+      Environment: !Ref Environment
+      ManagedBy: SAM
+
+Resources:
+  # Lambda Function
+  TimestampAuthorityFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      PackageType: Image
+      ImageUri: timestamp-authority:latest
+      ReservedConcurrentExecutions: !Ref ReservedConcurrentExecutions
+      Environment:
+        Variables:
+          PORT: "8080"
+          RUST_LOG: info
+      Policies:
+        - KMSDecryptPolicy:
+            KeyId: !Ref KMSKeyArn
+        - Statement:
+          - Effect: Allow
+            Action:
+              - kms:GetPublicKey
+              - kms:Sign
+              - kms:Verify
+            Resource: !Ref KMSKeyArn
+        - S3ReadPolicy:
+            BucketName: !Ref CertificateChainS3Bucket
+      Events:
+        TimestampRequest:
+          Type: Api
+          Properties:
+            Path: /api/v1/timestamp
+            Method: POST
+            RestApiId: !Ref TimestampAPI
+        GetCertChain:
+          Type: Api
+          Properties:
+            Path: /api/v1/timestamp/certchain
+            Method: GET
+            RestApiId: !Ref TimestampAPI
+        HealthCheck:
+          Type: Api
+          Properties:
+            Path: /healthz
+            Method: GET
+            RestApiId: !Ref TimestampAPI
+
+    Metadata:
+      DockerTag: lambda-latest
+      DockerContext: ../../
+      Dockerfile: Dockerfile.aws
+      DockerBuildTarget: lambda
+      DockerBuildArgs:
+        GOPROXY: "https://proxy.golang.org,direct"
+
+  # Lambda Function Log Group
+  TimestampAuthorityLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${TimestampAuthorityFunction}
+      RetentionInDays: !Ref LogRetentionDays
+
+  # API Gateway
+  TimestampAPI:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: !Ref Environment
+      EndpointConfiguration:
+        Type: REGIONAL
+      TracingEnabled: true
+      MethodSettings:
+        - ResourcePath: "/*"
+          HttpMethod: "*"
+          LoggingLevel: INFO
+          DataTraceEnabled: true
+          MetricsEnabled: true
+      AccessLogSetting:
+        DestinationArn: !GetAtt ApiGatewayAccessLogs.Arn
+        Format: >
+          {"requestId":"$context.requestId",
+          "ip":"$context.identity.sourceIp",
+          "caller":"$context.identity.caller",
+          "user":"$context.identity.user",
+          "requestTime":"$context.requestTime",
+          "httpMethod":"$context.httpMethod",
+          "resourcePath":"$context.resourcePath",
+          "status":"$context.status",
+          "protocol":"$context.protocol",
+          "responseLength":"$context.responseLength"}
+      Cors:
+        AllowMethods: "'GET,POST,OPTIONS'"
+        AllowHeaders: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+        AllowOrigin: "'*'"
+      GatewayResponses:
+        DEFAULT_4XX:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: "'*'"
+              Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+        DEFAULT_5XX:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: "'*'"
+              Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+      Tags:
+        Environment: !Ref Environment
+        ManagedBy: SAM
+
+  # API Gateway Access Logs
+  ApiGatewayAccessLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/apigateway/${AWS::StackName}-access-logs
+      RetentionInDays: !Ref LogRetentionDays
+
+  # CloudWatch Alarms
+  FunctionErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: !Sub "Lambda function ${TimestampAuthorityFunction} has high error rate"
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref TimestampAuthorityFunction
+      TreatMissingData: notBreaching
+
+  FunctionThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: !Sub "Lambda function ${TimestampAuthorityFunction} is being throttled"
+      MetricName: Throttles
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref TimestampAuthorityFunction
+      TreatMissingData: notBreaching
+
+  ApiGateway5XXErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: !Sub "API Gateway ${TimestampAPI} has high 5XX error rate"
+      MetricName: 5XXError
+      Namespace: AWS/ApiGateway
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: ApiName
+          Value: !Ref TimestampAPI
+      TreatMissingData: notBreaching
+
+  # X-Ray for distributed tracing
+  FunctionXRayGroup:
+    Type: AWS::XRay::Group
+    Properties:
+      GroupName: !Sub "${AWS::StackName}-timestamp-authority"
+      FilterExpression: 'service("timestamp-authority")'
+
+Outputs:
+  TimestampAPIEndpoint:
+    Description: API Gateway endpoint URL for Timestamp Authority
+    Value: !Sub "https://${TimestampAPI}.execute-api.${AWS::Region}.amazonaws.com/${Environment}"
+    Export:
+      Name: !Sub "${AWS::StackName}-ApiEndpoint"
+
+  TimestampRequestURL:
+    Description: Full URL for timestamp requests
+    Value: !Sub "https://${TimestampAPI}.execute-api.${AWS::Region}.amazonaws.com/${Environment}/api/v1/timestamp"
+
+  CertChainURL:
+    Description: Full URL to retrieve certificate chain
+    Value: !Sub "https://${TimestampAPI}.execute-api.${AWS::Region}.amazonaws.com/${Environment}/api/v1/timestamp/certchain"
+
+  FunctionName:
+    Description: Lambda Function Name
+    Value: !Ref TimestampAuthorityFunction
+    Export:
+      Name: !Sub "${AWS::StackName}-FunctionName"
+
+  FunctionArn:
+    Description: Lambda Function ARN
+    Value: !GetAtt TimestampAuthorityFunction.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-FunctionArn"
+
+  LogGroupName:
+    Description: CloudWatch Log Group Name
+    Value: !Ref TimestampAuthorityLogGroup
+
+  APIGatewayId:
+    Description: API Gateway ID
+    Value: !Ref TimestampAPI
+    Export:
+      Name: !Sub "${AWS::StackName}-ApiId"

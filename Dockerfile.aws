@@ -1,0 +1,62 @@
+# Multi-stage Dockerfile for Timestamp Authority - AWS Optimized
+# Optimized for AWS ECS Fargate and AWS Lambda (via Lambda Web Adapter)
+# Copyright 2024 - AWS Deployment Configuration
+
+# Build stage
+FROM golang:1.21-alpine AS builder
+
+# Install build dependencies
+RUN apk add --no-cache git make ca-certificates
+
+WORKDIR /build
+
+# Copy go mod files first for better caching
+COPY go.mod go.sum ./
+RUN go mod download
+
+# Copy source code
+COPY . .
+
+# Build the timestamp-server binary with optimizations
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+    -ldflags="-w -s -X main.version=$(git describe --tags --always --dirty 2>/dev/null || echo 'dev')" \
+    -trimpath \
+    -o timestamp-server \
+    ./cmd/timestamp-server
+
+# Production stage for ECS Fargate
+FROM gcr.io/distroless/static-debian11:nonroot AS production
+
+# Copy CA certificates for NTP/KMS connections
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+
+# Copy the binary
+COPY --from=builder /build/timestamp-server /timestamp-server
+
+# Use non-root user for security
+USER nonroot:nonroot
+
+# Expose default port
+EXPOSE 3000
+
+# Metadata labels
+LABEL org.opencontainers.image.source="https://github.com/sigstore/timestamp-authority"
+LABEL org.opencontainers.image.description="Sigstore Timestamp Authority - AWS Production Deployment"
+LABEL org.opencontainers.image.licenses="Apache-2.0"
+
+# Run the server
+ENTRYPOINT ["/timestamp-server"]
+CMD ["serve", "--port", "3000"]
+
+# Lambda stage - using AWS Lambda Web Adapter
+FROM public.ecr.aws/awsguru/aws-lambda-adapter:0.8.1 AS lambda-adapter
+FROM production AS lambda
+
+# Copy Lambda Web Adapter
+COPY --from=lambda-adapter /lambda-adapter /opt/extensions/lambda-adapter
+
+# Lambda expects port 8080 by default
+ENV PORT=8080
+
+# Override CMD for Lambda
+CMD ["serve", "--port", "8080"]

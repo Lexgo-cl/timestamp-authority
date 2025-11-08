@@ -37,9 +37,15 @@ func TestVerifyCertChain(t *testing.T) {
 		t.Fatalf("unexpected failure verifying certificate chain: %v", err)
 	}
 
-	// failure: not enough certificates
-	if err := VerifyCertChain([]*x509.Certificate{leafCert}, leafKey); err == nil || !strings.Contains(err.Error(), "must contain at least two") {
-		t.Fatalf("expected failure verifying certificate chain: %v", err)
+	// failure: single leaf certificate (not a CA)
+	if err := VerifyCertChain([]*x509.Certificate{leafCert}, leafKey); err == nil || !strings.Contains(err.Error(), "must be a CA certificate") {
+		t.Fatalf("expected failure verifying single leaf certificate: %v", err)
+	}
+
+	// success: single root CA certificate with timestamping EKU
+	rootCertWithTimestamping, rootKeyWithTimestamping, _ := testutils.GenerateRootCaWithTimestamping()
+	if err := VerifyCertChain([]*x509.Certificate{rootCertWithTimestamping}, rootKeyWithTimestamping); err != nil {
+		t.Fatalf("unexpected failure verifying single root CA certificate: %v", err)
 	}
 
 	// failure: mismatched public key

@@ -1,0 +1,49 @@
+# Example Terraform variables file
+# Copy this file to terraform.tfvars and fill in your values
+
+# AWS Configuration
+aws_region = "us-east-1"
+environment = "production"
+
+# Project Configuration
+project_name = "timestamp-authority"
+
+# Network Configuration (REQUIRED - You must provide these)
+vpc_id = "vpc-xxxxxxxxxxxxxxxxx"  # Your VPC ID
+
+# Private subnets for ECS tasks (at least 2 for high availability)
+private_subnet_ids = [
+  "subnet-xxxxxxxxxxxxxxxxx",
+  "subnet-yyyyyyyyyyyyyyyyy"
+]
+
+# Public subnets for ALB (at least 2 for high availability)
+public_subnet_ids = [
+  "subnet-zzzzzzzzzzzzzzzzz",
+  "subnet-aaaaaaaaaaaaaaaaaa"
+]
+
+# KMS Configuration (REQUIRED)
+# This is the KMS key used for signing timestamps
+kms_key_arn = "arn:aws:kms:us-east-1:123456789012:key/12345678-1234-1234-1234-123456789012"
+
+# Certificate Configuration (REQUIRED)
+# S3 bucket containing your root certificate chain
+certificate_chain_s3_bucket = "my-timestamp-authority-config"
+certificate_chain_s3_key    = "certificates/root-chain.pem"
+
+# Optional: NTP monitoring configuration
+ntp_config_s3_key = "config/ntpsync.yaml"
+
+# Scaling Configuration
+desired_count = 2  # Number of ECS tasks (minimum 2 for HA)
+
+# Fargate Configuration
+# 256 (.25 vCPU) - 512 MB to 2048 MB
+# 512 (.5 vCPU)  - 1024 MB to 4096 MB
+# 1024 (1 vCPU)  - 2048 MB to 8192 MB
+cpu    = 512    # Fargate CPU units
+memory = 1024   # Fargate memory in MB
+
+# Monitoring
+enable_container_insights = true

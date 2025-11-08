@@ -1,0 +1,40 @@
+# AWS SAM Configuration File
+# Copy this to samconfig.toml and customize for your environment
+
+version = 0.1
+
+[default]
+[default.global.parameters]
+stack_name = "timestamp-authority-prod"
+
+[default.build.parameters]
+cached = true
+parallel = true
+
+[default.deploy.parameters]
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+resolve_s3 = true
+region = "us-east-1"
+parameter_overrides = [
+    "Environment=production",
+    "KMSKeyArn=arn:aws:kms:us-east-1:123456789012:key/12345678-1234-1234-1234-123456789012",
+    "CertificateChainS3Bucket=my-timestamp-config-bucket",
+    "CertificateChainS3Key=certificates/root-chain.pem",
+    "MemorySize=512",
+    "Timeout=30",
+    "LogRetentionDays=30",
+    "ReservedConcurrentExecutions=10"
+]
+
+[default.package.parameters]
+resolve_s3 = true
+
+[default.sync.parameters]
+watch = true
+
+[default.local_start_api.parameters]
+warm_containers = "EAGER"
+
+[default.local_start_lambda.parameters]
+warm_containers = "EAGER"

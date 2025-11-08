@@ -32,7 +32,59 @@ var (
 // VerifyCertChain verifies that the certificate chain is valid for issuing
 // timestamping certificates. The chain should start with a leaf certificate,
 // followed by any number of intermediates, and end with the root certificate.
+//
+// This function supports two modes:
+// 1. Single certificate mode: A root CA certificate is used directly for signing
+// 2. Traditional mode: Leaf -> Intermediate(s) -> Root chain
 func VerifyCertChain(certs []*x509.Certificate, signer crypto.Signer) error {
+	if len(certs) == 0 {
+		return errors.New("certificate chain must contain at least one certificate")
+	}
+
+	// Single certificate mode: Root CA used directly
+	if len(certs) == 1 {
+		return verifySingleCertMode(certs[0], signer)
+	}
+
+	// Traditional multi-certificate chain mode
+	return verifyMultiCertChain(certs, signer)
+}
+
+// verifySingleCertMode validates a single root certificate used directly for timestamping
+func verifySingleCertMode(cert *x509.Certificate, signer crypto.Signer) error {
+	// Certificate must be a CA certificate (self-signed root)
+	if !cert.IsCA {
+		return errors.New("single certificate must be a CA certificate")
+	}
+
+	// Verify the certificate has timestamping EKU
+	var hasTimestampingEKU bool
+	for _, extKeyUsage := range cert.ExtKeyUsage {
+		if extKeyUsage == x509.ExtKeyUsageTimeStamping {
+			hasTimestampingEKU = true
+			break
+		}
+	}
+	if !hasTimestampingEKU {
+		return errors.New("certificate must have timestamping extended key usage")
+	}
+
+	// Verify the certificate can be used for digital signatures
+	if cert.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+		return errors.New("certificate must have digital signature key usage")
+	}
+
+	// Verify the signer's public key matches the certificate
+	if err := cryptoutils.EqualKeys(cert.PublicKey, signer.Public()); err != nil {
+		return err
+	}
+
+	// Verify the key's strength
+	return cryptoutils.ValidatePubKey(signer.Public())
+}
+
+// verifyMultiCertChain validates a traditional leaf -> intermediate(s) -> root chain
+func verifyMultiCertChain(certs []*x509.Certificate, signer crypto.Signer) error {
 	// Chain must contain at least one CA certificate and a leaf certificate
 	if len(certs) < 2 {
 		return errors.New("certificate chain must contain at least two certificates")
