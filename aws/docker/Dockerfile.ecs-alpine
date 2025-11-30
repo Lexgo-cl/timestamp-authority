@@ -1,0 +1,119 @@
+# Copyright 2024 The Sigstore Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Alternative ECS Dockerfile with Alpine for smaller size and shell access
+
+FROM golang:1.21.5-alpine AS builder
+
+# Install build dependencies
+RUN apk add --no-cache git ca-certificates
+
+ENV APP_ROOT=/opt/app-root
+ENV GOPATH=$APP_ROOT
+
+WORKDIR $APP_ROOT/src/
+ADD go.mod go.sum $APP_ROOT/src/
+RUN go mod download
+
+# Add source code
+ADD ./cmd/ $APP_ROOT/src/cmd/
+ADD ./pkg/ $APP_ROOT/src/pkg/
+
+# Build with optimizations
+ARG SERVER_LDFLAGS
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+    -ldflags "${SERVER_LDFLAGS} -s -w" \
+    -o timestamp-server \
+    ./cmd/timestamp-server
+
+# Production stage
+FROM alpine:3.19
+
+# Install runtime dependencies
+RUN apk add --no-cache \
+    ca-certificates \
+    wget \
+    curl \
+    aws-cli
+
+# Copy binary from builder
+COPY --from=builder /opt/app-root/src/timestamp-server /usr/local/bin/timestamp-server
+
+# Create app user
+RUN addgroup -g 1000 appuser && \
+    adduser -D -u 1000 -G appuser appuser
+
+# Create working directory
+WORKDIR /app
+RUN chown -R appuser:appuser /app
+
+# Create startup script with certificate loading logic
+COPY --chown=appuser:appuser <<'EOF' /app/entrypoint.sh
+#!/bin/sh
+set -e
+
+echo "Starting Timestamp Authority..."
+
+# Load certificate chain from Secrets Manager if specified
+if [ -n "$CERTIFICATE_CHAIN_SECRET_ARN" ]; then
+    echo "Loading certificate chain from Secrets Manager..."
+    aws secretsmanager get-secret-value \
+        --secret-id "$CERTIFICATE_CHAIN_SECRET_ARN" \
+        --query SecretString \
+        --output text > /app/certs/chain.crt.pem
+    export CERTIFICATE_CHAIN_PATH=/app/certs/chain.crt.pem
+fi
+
+# Load from S3 if specified
+if [ -n "$CERT_S3_BUCKET" ] && [ -n "$CERT_S3_KEY" ]; then
+    echo "Loading certificate chain from S3..."
+    aws s3 cp "s3://${CERT_S3_BUCKET}/${CERT_S3_KEY}" /app/certs/chain.crt.pem
+    export CERTIFICATE_CHAIN_PATH=/app/certs/chain.crt.pem
+fi
+
+# Verify certificate chain exists
+if [ ! -f "$CERTIFICATE_CHAIN_PATH" ]; then
+    echo "ERROR: Certificate chain not found at $CERTIFICATE_CHAIN_PATH"
+    exit 1
+fi
+
+echo "Certificate chain loaded successfully"
+
+# Start the server
+exec /usr/local/bin/timestamp-server serve \
+    --timestamp-signer="${TIMESTAMP_SIGNER:-kms}" \
+    --timestamp-signer-hash="${TIMESTAMP_SIGNER_HASH:-sha384}" \
+    --kms-key-resource="${KMS_KEY_RESOURCE}" \
+    --certificate-chain-path="${CERTIFICATE_CHAIN_PATH}" \
+    --port="${PORT:-3000}"
+EOF
+
+RUN chmod +x /app/entrypoint.sh && \
+    mkdir -p /app/certs && \
+    chown -R appuser:appuser /app
+
+# Switch to non-root user
+USER appuser
+
+# Health check using wget
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD wget --no-verbose --tries=1 --spider http://localhost:${PORT:-3000}/api/v1/timestamp/certchain || exit 1
+
+# Expose port
+EXPOSE 3000
+
+# Set the entrypoint
+ENTRYPOINT ["/app/entrypoint.sh"]
+EOF
+
